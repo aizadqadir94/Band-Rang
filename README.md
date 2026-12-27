@@ -141,3 +141,28 @@ After the hidden trump has been selected, a human member of the trump-setting te
 
 - Any seated player on either team can privately highlight cards of the selected trump suit by double-tapping the top-left round/bidding badge.
 - If hidden trump survives until the final trick, the server reveals and unlocks it while calculating legal moves, so the hand cannot get stuck.
+
+
+## Expert simulation AI update
+
+Replace `server.js` with the supplied version. No client changes or new npm dependencies are required. The server defaults to 64 sampled scenarios per decision, with `RANG_AI_SAMPLES` configurable from 8 to 160 (e.g. 128 for more search at increased CPU cost). The AI compares full-hand outcomes, including the actual contract, pile, same-seat consecutive wins, Ace penalty, hidden-trump reveal, and the 52-point match target. It samples unknown cards from the acting player's own hand, public plays, public voids and hand sizes. It never uses actual opponent card identities. The hidden suit is available to every human through the existing hint; the exact locked rank is sampled until public or owned by the acting bot. The sampling is approximate rather than a calibrated Bayesian model. Late in the hand, it searches every continuation in each sampled world with a perfect-information team minimax approximation.
+
+The rollout weights are selected by offline paired self-play: hold=1, card cost=1.5, lead=1, scoop=1.6. Six candidates were evaluated over 1,920 training hands and 1,200 separate validation hands. The chosen policy averaged +1.64 and +3.03 net points per hand, respectively, against the initial rollout policy (including a small trick tie-break in these figures). It is not a neural network and does not continuously learn while hosted.
+
+Test results: 180 rule-parity hands, 7,572 card decisions (4,380 while trump was hidden), 30 simulated bidding checks, 30 trump-selection checks and 240 privacy checks. In a separate small benchmark with fixed contracts, the expert search won 14 of 24 hands against the previous upgraded heuristic bot, averaging +1.875 actual net points per hand. These results do not prove superiority against expert human players or validate a complete multiplayer session. WebSocket package `ws` was not installed in the test environment; the simulator and actual game handlers were tested without launching the network server.
+
+### Reproduce offline tests and self-play
+
+Run in the project directory (the test harness needs only Node):
+
+```sh
+node test-ai.cjs check
+node test-ai.cjs extra
+node test-ai.cjs train
+node test-ai.cjs bench '{"hold":1,"cost":1.5,"lead":1,"scoop":1.6}' 12 64
+```
+
+The training command compares candidate weight sets and reports the winner; it does not automatically rewrite the deployed configuration. To apply a different validated policy, edit `EX_DEFAULT` in `server.js`. Benchmark results vary with deal seeds and sample count. Run `npm install` and `npm start` for the real multiplayer app.
+
+## Fixed player-perspective spectators
+Enter a room code and select Watch, then choose an occupied seat. The server locks the perspective for that spectator identity for the lifetime of the room. The board rotates and displays only the chosen hand, legal cards and selected trump information. Spectators cannot issue gameplay or management commands. Reconnection preserves the choice. A new browser session can still create a separate spectator identity; use trusted friends only.

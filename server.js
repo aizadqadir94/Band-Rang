@@ -137,6 +137,7 @@ function newRoom(code) {
     // Bot intelligence uses only public play history plus each bot's own hand.
     botVoidSuits: [[], [], [], []],
     botTrickHistory: [],
+    botPrivateDiscards: [[], [], [], []],
     botLastLeadSuit: [null, null, null, null],
   };
 }
@@ -229,14 +230,14 @@ function stateFor(room, seat, isSpectator = false) {
   const bidFloor = room.highBid ? room.highBid.amount + 1 : MIN_BID;
   return {
     type: "state",
-    you: isSpectator ? null : seat,
+    you: seat,
     isSpectator,
     code: room.code,
     phase: room.phase,
     players: room.seats.map((s) => (s ? { name: s.name, connected: s.connected, bot: !!s.bot } : null)),
     spectators: room.spectators.map((s) => ({ name: s.name, connected: s.connected })),
     handCounts: room.hands.map((h) => h.length),
-    hand: !isSpectator && seat != null && seat >= 0 ? room.hands[seat] : [],
+    hand: seat != null && seat >= 0 ? room.hands[seat] : [],
     dealer: room.dealer,
     // bidding
     bids: room.bids,
@@ -244,14 +245,14 @@ function stateFor(room, seat, isSpectator = false) {
     bidTurn: room.bidTurn,
     bidFloor,
     bidCount: room.bidCount,
-    canBidNow: !isSpectator && room.phase === "bidding" && room.bidTurn === seat && room.bids[seat] == null,
+    canBidNow: seat != null && room.phase === "bidding" && room.bidTurn === seat && room.bids[seat] == null,
     // trump: exact card is revealed publicly only after trump becomes active.
     trump: room.trumpActive ? room.trump : null,
     trumpCard: room.trumpActive ? room.trumpCard : null,
-    trumpCardId: room.trumpActive || (!isSpectator && seat === room.trumpHolder) ? room.trumpCardId : null,
+    trumpCardId: room.trumpActive || (seat != null && seat === room.trumpHolder) ? room.trumpCardId : null,
     trumpActive: room.trumpActive,
     trumpHolder: room.trumpHolder,
-    isMyTrumpPick: !isSpectator && room.phase === "pickTrump" && room.trumpHolder === seat,
+    isMyTrumpPick: seat != null && room.phase === "pickTrump" && room.trumpHolder === seat,
     // play
     turn: room.turn,
     trick: room.trick.map(publicPlay),
@@ -263,8 +264,8 @@ function stateFor(room, seat, isSpectator = false) {
     loserTeam: room.loserTeam,
     skipsDone: room.skipsDone,
     message: room.message,
-    legal: isSpectator ? [] : legalMoveIds(room, seat),
-    isMyTurn: !isSpectator && room.turn === seat && room.phase === "playing",
+    legal: seat == null ? [] : legalMoveIds(room, seat),
+    isMyTurn: seat != null && room.turn === seat && room.phase === "playing",
   };
 }
 function broadcast(room) {
@@ -273,7 +274,7 @@ function broadcast(room) {
     if (s && s.connected && !s.bot && s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify(stateFor(room, seat, false)));
   });
   room.spectators.forEach((s) => {
-    if (s && s.connected && s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify(stateFor(room, null, true)));
+    if (s && s.connected && s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify(stateFor(room, s.watchSeat ?? null, true)));
   });
   maybeScheduleBots(room);
 }
@@ -309,6 +310,7 @@ function startHand(room) {
   room.aceWonLastTrick = [false, false, false, false];
   room.botVoidSuits = [[], [], [], []];
   room.botTrickHistory = [];
+  room.botPrivateDiscards = [[], [], [], []];
   room.botLastLeadSuit = [null, null, null, null];
   room.tricksWon = [0, 0];
   room.khoti = null;
@@ -490,6 +492,7 @@ function resetToLobby(room) {
   room.aceWonLastTrick = [false, false, false, false];
   room.botVoidSuits = [[], [], [], []];
   room.botTrickHistory = [];
+  room.botPrivateDiscards = [[], [], [], []];
   room.botLastLeadSuit = [null, null, null, null];
   room.tricksWon = [0, 0];
   room.scores = [0, 0];
@@ -548,7 +551,7 @@ function effectiveBotValue(room, seat, card) {
   return cardStrength(card);
 }
 function botKnowsTrump(room, seat) {
-  return !!room.trumpActive || seat === room.trumpHolder;
+  return !!room.trumpActive || room.trumpHolder != null; // Same suit hint available to every seated human.
 }
 function knownTrumpSuit(room, seat) {
   return botKnowsTrump(room, seat) ? room.trump : null;
@@ -576,7 +579,7 @@ function higherUnseenCount(room, seat, card) {
   return count;
 }
 function isTopRemaining(room, seat, card) {
-  return higherUnseenCount(room, seat, card) === 0;
+  return effectiveBotValue(room, seat, card) > 0 && higherUnseenCount(room, seat, card) === 0 && !(room.hands[seat] || []).some(c => c.suit === card.suit && effectiveBotValue(room, seat, c) > effectiveBotValue(room, seat, card));
 }
 function suitLeadCount(room, suit) {
   return (room.botTrickHistory || []).filter((h) => h.leadSuit === suit).length;
@@ -593,27 +596,39 @@ function botCandidateWins(room, seat, card) {
     faceDown: willBotPlayFaceDown(room, seat),
     zeroAce: card.rank === "A" && room.aceWonLastTrick[seat],
   };
-  const best = bestPlayInTrick([...room.trick, candidate], room.trump, room.trumpActive);
+  const best = bestPlayInTrick([...room.trick, candidate], room.trump, botTrumpActive(room, seat));
   return best === candidate;
 }
 function currentWinningSeat(room) {
   if (!room.trick.length) return null;
   return bestPlayInTrick(room.trick, room.trump, room.trumpActive).seat;
 }
-function cardHoldConfidence(room, seat, card) {
-  const leftToPlay = Math.max(0, 4 - (room.trick.length + 1));
-  const higher = higherUnseenCount(room, seat, card);
-  let confidence = 1 - Math.min(0.85, higher * 0.22);
-  if (leftToPlay === 0) confidence = 1;
-  else if (leftToPlay === 1) confidence += 0.16;
-  if (room.trumpActive && card.suit !== room.trump) {
-    const lead = room.trick[0]?.card?.suit || card.suit;
-    const playersAfter = [];
-    for (let step = 1; step <= leftToPlay; step++) playersAfter.push((seat + step) % 4);
-    if (playersAfter.some((s) => isKnownVoid(room, s, lead))) confidence -= 0.35;
+function botTrumpActive(room, seat) {
+  const lead = room.trick[0]?.card?.suit;
+  return room.trumpActive || !!(lead && TEAM_OF(seat) !== TEAM_OF(room.trumpHolder) && !room.hands[seat].some(c => c.suit === lead));
+}
+// Estimate danger using only own cards, visible history and public void signals.
+function botHold(room, seat, play, active) {
+  const lead = room.trick[0]?.card?.suit || play.card.suit;
+  const unseen = buildDeck().filter(c => !room.hands[seat].some(x => x.id === c.id) && !publicPlayedCards(room).some(x => x.id === c.id));
+  let confidence = 1;
+  for (let step = 1; step <= 3-room.trick.length; step++) {
+    const other = (seat + step) % 4;
+    if (TEAM_OF(other) === TEAM_OF(seat)) continue;
+    const voidLead = isKnownVoid(room, other, lead);
+    const threats = unseen.filter(c => {
+      if (isKnownVoid(room, other, c.suit)) return false;
+      if (!voidLead && c.suit !== lead && c.suit !== room.trump) return false;
+      const p = {seat: other, card: c, zeroAce: c.rank === "A" && room.aceWonLastTrick[other]};
+      const live = active || (TEAM_OF(other) !== TEAM_OF(room.trumpHolder) && c.suit !== lead);
+      if (bestPlayInTrick([play,p], room.trump, live) !== p) return false;
+      return c.suit === lead || (live && c.suit === room.trump);
+    });
+    let risk = 0;
+    for (const c of threats) risk += c.suit === lead || voidLead ? 0.30 : 0.09;
+    confidence *= Math.max(0.06, 1-Math.min(0.94,risk));
   }
-  if (isTopRemaining(room, seat, card)) confidence += 0.25;
-  return Math.max(0, Math.min(1, confidence));
+  return confidence;
 }
 function discardScore(room, seat, card, { beforeReveal = false, defender = false } = {}) {
   const hand = room.hands[seat] || [];
@@ -758,7 +773,7 @@ function choosePostRevealLead(room, seat, cards) {
   if (sureWinner) return sureWinner;
   return chooseBotDiscard(room, seat, cards);
 }
-function chooseBotBid(room, seat) {
+function chooseHeuristicBid(room, seat) {
   const floor = room.highBid ? room.highBid.amount + 1 : MIN_BID;
   if (floor > 13) return "pass";
   const hand = room.hands[seat] || [];
@@ -775,8 +790,7 @@ function chooseBotBid(room, seat) {
   const queens = hand.filter((c) => c.rank === "Q").length;
   const voidPotential = Object.values(counts).filter((n) => n <= 1).length;
   const evaluation = bestSuitPower + aces * 2.8 + kings * 1.5 + queens * 0.7 + voidPotential * 0.45;
-  let ceiling = 7 + Math.floor(evaluation / 7.2);
-  ceiling = Math.max(7, Math.min(11, ceiling));
+  let ceiling = Math.min(10, 6 + Math.floor(evaluation / 12));
 
   // Do not casually outbid a partner in the one-round auction.
   if (room.highBid && TEAM_OF(room.highBid.seat) === TEAM_OF(seat)) {
@@ -784,7 +798,7 @@ function chooseBotBid(room, seat) {
   }
   return floor <= ceiling ? floor : "pass";
 }
-function chooseBotTrump(room, seat) {
+function chooseHeuristicTrump(room, seat) {
   const hand = room.hands[seat] || [];
   if (!hand.length) return null;
   const suits = SUITS.map((suit) => {
@@ -802,59 +816,239 @@ function chooseBotTrump(room, seat) {
   const lowest = [...chosenSuit.cards].sort((a, b) => cardStrength(a) - cardStrength(b))[0];
   return lowest?.id || chosenSuit.cards[0]?.id || null;
 }
-function chooseBotCard(room, seat) {
+function chooseHeuristicCard(room, seat) {
   const ids = legalMoveIds(room, seat);
-  const cards = (room.hands[seat] || []).filter((c) => ids.includes(c.id));
+  const cards = room.hands[seat].filter(c => ids.includes(c.id));
   if (!cards.length) return null;
-
-  if (room.trick.length === 0) {
-    const lead = room.trumpActive
-      ? choosePostRevealLead(room, seat, cards)
-      : choosePreRevealLead(room, seat, cards);
-    return (lead || cards[0]).id;
-  }
-
-  // The setter's pre-reveal void card will be face down and cannot win.
+  if (cards.length === 1) return cards[0].id;
   if (willBotPlayFaceDown(room, seat)) return chooseBotDiscard(room, seat, cards).id;
-
-  const partner = partnerOf(seat);
-  const winningSeat = currentWinningSeat(room);
-  const partnerWinning = winningSeat === partner;
-  const winningCards = cards
-    .filter((c) => botCandidateWins(room, seat, c))
-    .sort((a, b) => effectiveBotValue(room, seat, a) - effectiveBotValue(room, seat, b));
-
-  // Never overtake a partner who is already winning. This preserves controls
-  // and, after reveal, protects the partner's chance to complete a scoop.
-  if (partnerWinning) return chooseBotDiscard(room, seat, cards).id;
-  if (!winningCards.length) return chooseBotDiscard(room, seat, cards).id;
-
-  const cheapestWin = winningCards[0];
-  const lastToPlay = room.trick.length === 3;
-  const biddingTeam = TEAM_OF(room.highBid.seat);
-  const myTeam = TEAM_OF(seat);
-  const defender = myTeam !== biddingTeam;
-  const opponentAboutToScoop = room.trumpActive && winningSeat === room.lastWinnerSeat;
-  const bidNeed = Math.max(0, room.highBid.amount - room.tricksWon[biddingTeam]);
-  const bidClose = bidNeed <= room.pile + 3;
-  const confidence = cardHoldConfidence(room, seat, cheapestWin);
-
-  let shouldWin = lastToPlay || opponentAboutToScoop;
-  if (!room.trumpActive) {
-    // Before reveal, defenders value the lead because it lets them attack a
-    // short suit. The setting team also takes control when it can do so
-    // efficiently, instead of blindly throwing away every honor.
-    if (defender) shouldWin ||= confidence >= 0.56;
-    else shouldWin ||= confidence >= 0.7 || effectiveBotValue(room, seat, cheapestWin) <= 11;
-  } else {
-    const pileValue = room.pile + 1;
-    if (myTeam === biddingTeam) shouldWin ||= bidClose || pileValue >= 2 || confidence >= 0.72;
-    else shouldWin ||= bidClose || pileValue >= 2 || confidence >= 0.66;
+  const active = botTrumpActive(room, seat);
+  const team = TEAM_OF(seat);
+  const bidTeam = TEAM_OF(room.highBid.seat);
+  const need = room.highBid.amount - room.tricksWon[bidTeam];
+  const urgent = need <= room.pile + 1 || room.pile >= 3;
+  const preferred = !room.trick.length ? (active ? choosePostRevealLead(room, seat, cards) : choosePreRevealLead(room, seat, cards)) : null;
+  let best = null, bestScore = -Infinity;
+  for (const card of cards) {
+    const candidate = {seat, card, zeroAce: card.rank === "A" && room.aceWonLastTrick[seat]};
+    const winner = bestPlayInTrick([...room.trick,candidate], room.trump, active);
+    const ours = TEAM_OF(winner.seat) === team;
+    const hold = botHold(room, seat, winner, active);
+    const scoop = active && room.trumpActive && room.liveTrickResolved && winner.seat === room.lastWinnerSeat;
+    const value = 45 + room.pile * 9 + (urgent ? 25 : 0);
+    let score = (ours ? hold : -(1-hold)*0.1-hold) * value;
+    if (scoop) score += (ours ? 1 : -1) * hold * (35 + room.pile * 18);
+    if (winner === candidate && active && !scoop) {
+      const controls = room.hands[seat].filter(c => c.id !== card.id && c.rank !== "A" && isTopRemaining(room, seat, c));
+      score += hold * Math.min(20, controls.length * 8);
+    }
+    score -= discardScore(room, seat, card, {beforeReveal: !active, defender: team !== bidTeam}) * 0.25;
+    if (preferred?.id === card.id) score += 12;
+    // Do not spend a trump to overtake a secure partner, but protect a vulnerable one.
+    if (winner === candidate && room.trick.length) {
+      const previous = bestPlayInTrick(room.trick, room.trump, active);
+      if (TEAM_OF(previous.seat) === team) score -= 8;
+    }
+    if (score > bestScore) { bestScore = score; best = card; }
   }
-
-  if (shouldWin) return cheapestWin.id;
-  return chooseBotDiscard(room, seat, cards).id;
+  return best.id;
 }
+// ===== Expert search: sampled hidden deals, full-hand rollouts =====
+// Only the information available to the acting player is used to construct worlds.
+const EX_DECK = buildDeck();
+const EX_RANK = c => RANK_VALUE[c.rank];
+const EX_TEAM = s => s % 2;
+// Selected by paired self-play; validated on separate seeded deals.
+const EX_DEFAULT = {hold: 1, cost: 1.5, lead: 1, scoop: 1.6};
+function exShuffle(a, rng) {
+  a = a.slice(); for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a;
+}
+function exWorld(room, seat, rng=Math.random) {
+  const own=room.hands[seat].slice(), holder=room.trumpHolder, trump=room.trump;
+  const seen=new Set(own.map(c=>c.id)), slots=[], fixed=[[],[],[],[]];
+  fixed[seat]=own;
+  const ownDiscards=new Map((room.botPrivateDiscards?.[seat]||[]).map(d=>[d.trick,d.card]));
+  const voids=[[],[],[],[]];
+  // Reconstruct when a void became known. Hidden discards are separate unknown slots.
+  const history=room.botTrickHistory||[];
+  const all=[...history.map(h=>h.plays),room.trick];
+  for(let t=0;t<all.length;t++){
+    const plays=all[t], lead=plays[0]?.card?.suit;
+    for(const p of plays){
+      if(p.faceDown){
+        if(p.seat===seat && ownDiscards.has(t)){seen.add(ownDiscards.get(t).id);continue;}
+        slots.push({seat:p.seat,dead:true,exclude:[...voids[p.seat],...(lead?[lead]:[])]});
+        if(lead&&!voids[p.seat].includes(lead))voids[p.seat].push(lead);
+      } else if(p.card){
+        seen.add(p.card.id);
+        // A locked trump can be the only lead-suit card held by the setter.
+        const wasLive=t<history.length?history[t].trumpActive:room.trumpActive;
+        if(lead&&p.card.suit!==lead&&!(p.seat===holder&&lead===trump&&!wasLive)&&!voids[p.seat].includes(lead))voids[p.seat].push(lead);
+      }
+    }
+  }
+  const exact=room.trumpActive||seat===holder?room.trumpCardId:null;
+  const publicVoid=(room.botVoidSuits||[[],[],[],[]]).map((v,s)=>[...new Set([...v,...voids[s]])]);
+  // Server's explicit void observations are authoritative; derived observations
+  // can be ambiguous around the locked card and are used only for dead slots.
+  for(let s=0;s<4;s++)publicVoid[s]=(room.botVoidSuits?.[s]||[]).slice();
+  let locked=exact?EX_DECK.find(c=>c.id===exact):null;
+  const unknown=EX_DECK.filter(c=>!seen.has(c.id));
+  if(locked&&!seen.has(locked.id)&&holder!==seat){fixed[holder].push(locked);unknown.splice(unknown.findIndex(c=>c.id===locked.id),1);}
+  if(!room.trumpActive&&!locked){
+    const options=unknown.filter(c=>c.suit===trump);
+    if(!options.length)return null;
+    // Hidden trump is usually a low card, but every possible rank remains eligible.
+    const weighted=options.flatMap(c=>Array(Math.max(1,Math.round((15-EX_RANK(c))/3))).fill(c));
+    locked=weighted[Math.floor(rng()*weighted.length)];
+    fixed[holder].push(locked);unknown.splice(unknown.indexOf(locked),1);
+  }
+  for(let s=0;s<4;s++)if(s!==seat){
+    const n=room.hands[s].length-fixed[s].length;
+    if(n<0)return null;
+    for(let i=0;i<n;i++)slots.push({seat:s,dead:false,exclude:publicVoid[s]});
+  }
+  if(slots.length!==unknown.length)return null;
+  // Randomized bipartite matching satisfies hand sizes and all known voids.
+  const shuffled=exShuffle(unknown,rng), order=exShuffle(slots,rng);
+  const edges=order.map(slot=>exShuffle(shuffled.map((c,i)=>slot.exclude.includes(c.suit)?-1:i).filter(i=>i>=0),rng));
+  const assigned=Array(shuffled.length).fill(-1);
+  function augment(i,visited){for(const j of edges[i]){if(visited[j])continue;visited[j]=true;if(assigned[j]<0||augment(assigned[j],visited)){assigned[j]=i;return true;}}return false;}
+  for(const i of order.map((_,i)=>i).sort((a,b)=>edges[a].length-edges[b].length))if(!augment(i,[]))return null;
+  for(let j=0;j<assigned.length;j++){const slot=order[assigned[j]];if(!slot.dead)fixed[slot.seat].push(shuffled[j]);}
+  const visible=new Set();for(const plays of all)for(const p of plays)if(!p.faceDown&&p.card)visible.add(p.card.id);
+  return {hands:fixed, trump, lock:locked?.id||exact, holder, active:room.trumpActive, live:room.liveTrickResolved,
+    last:room.lastWinnerSeat, ace:room.aceWonLastTrick.slice(), turn:seat,
+    trick:room.trick.map(p=>({seat:p.seat,card:p.faceDown?null:p.card,faceDown:p.faceDown,zeroAce:p.zeroAce})),
+    pile:room.pile, won:room.tricksWon.slice(), bid:room.highBid.amount, voids:publicVoid, visible, done:false};
+}
+function exClone(s){return {...s,hands:s.hands.map(h=>h.slice()),ace:s.ace.slice(),trick:s.trick.slice(),won:s.won.slice(),voids:s.voids.map(v=>v.slice()),visible:new Set(s.visible)};}
+function exReveal(s){s.active=true;s.last=null;}
+function exLegal(s){
+  const seat=s.turn, hand=s.hands[seat];
+  if(!s.active&&seat===s.holder&&hand.length===1&&hand[0].id===s.lock)exReveal(s);
+  const cards=!s.active&&seat===s.holder?hand.filter(c=>c.id!==s.lock):hand;
+  const lead=s.trick[0]?.card?.suit;
+  if(!lead)return cards;
+  const follow=cards.filter(c=>c.suit===lead);if(follow.length)return follow;
+  if(!s.active&&EX_TEAM(seat)!==EX_TEAM(s.holder)){const tr=cards.filter(c=>c.suit===s.trump);if(tr.length)return tr;}
+  return cards;
+}
+function exPreview(s,c){
+  const seat=s.turn,lead=s.trick[0]?.card?.suit;
+  const voidLead=!!lead&&!s.hands[seat].some(x=>x.suit===lead);
+  const active=s.active||(voidLead&&EX_TEAM(seat)!==EX_TEAM(s.holder));
+  const play={seat,card:c,faceDown:voidLead&&!s.active&&seat===s.holder,zeroAce:c.rank==='A'&&s.ace[seat]};
+  return {play,active,winner:bestPlayInTrick([...s.trick,play],s.trump,active),voidLead};
+}
+function exApply(s,c){
+  const {play,active,voidLead}=exPreview(s,c),seat=s.turn;
+  if(voidLead){const lead=s.trick[0].card.suit;if(!s.voids[seat].includes(lead))s.voids[seat].push(lead);}
+  if(active&&!s.active)exReveal(s);
+  s.hands[seat]=s.hands[seat].filter(x=>x.id!==c.id);s.trick.push(play);if(!play.faceDown)s.visible.add(c.id);
+  if(s.trick.length<4){s.turn=(seat+1)%4;return;}
+  const p=bestPlayInTrick(s.trick,s.trump,s.active),w=p.seat;
+  s.pile++;
+  const scoop=s.active&&s.live&&s.last===w;
+  if(scoop){s.won[EX_TEAM(w)]+=s.pile;s.pile=0;}
+  s.last=scoop?null:w;s.ace=[false,false,false,false];s.ace[w]=p.card.rank==='A'&&!p.zeroAce;
+  if(s.active)s.live=true;
+  s.trick=[];s.turn=w;
+  const left=s.hands.reduce((n,h)=>n+h.length,0)/4,team=EX_TEAM(s.holder);
+  if(left===0){s.won[EX_TEAM(w)]+=s.pile;s.pile=0;s.done=true;}
+  else if(s.won[team]>=s.bid||s.won[team]+s.pile+left<s.bid)s.done=true;
+}
+function exPolicy(s,cards,w=EX_DEFAULT){
+  if(cards.length===1)return cards[0];
+  const seat=s.turn,team=EX_TEAM(seat),partner=(seat+2)%4,def=team!==EX_TEAM(s.holder),hand=s.hands[seat];
+  const own=new Set(hand.map(c=>c.id)),counts=suitCounts(hand),lead=s.trick[0]?.card?.suit;
+  const unseen={};for(const suit of SUITS)unseen[suit]=EX_DECK.filter(c=>c.suit===suit&&!own.has(c.id)&&!s.visible.has(c.id));
+  let best=cards[0],bestScore=-Infinity;
+  for(const c of cards){
+    const {play,active,winner}=exPreview(s,c),ours=EX_TEAM(winner.seat)===team,rank=play.zeroAce?0:EX_RANK(c);
+    const led=lead||c.suit,wr=winner.zeroAce?0:EX_RANK(winner.card);let risk=0;
+    for(let k=1;k<=3-s.trick.length;k++){
+      const o=(seat+k)%4;if(EX_TEAM(o)!==(ours?1-team:team))continue;
+      if(!s.voids[o].includes(led)&&winner.card.suit===led)risk+=unseen[led].filter(x=>EX_RANK(x)>wr&&!(x.rank==='A'&&s.ace[o])).length*0.15;
+      if(winner.card.suit===s.trump&&active){if(!s.voids[o].includes(s.trump))risk+=unseen[s.trump].filter(x=>EX_RANK(x)>wr).length*(led===s.trump?0.12:0.06);}
+      else if((active||EX_TEAM(o)!==EX_TEAM(s.holder))&&led!==s.trump&&!s.voids[o].includes(s.trump))risk+=unseen[s.trump].length*(s.voids[o].includes(led)?0.16:0.025);
+    }
+    const hold=Math.max(0.08,1-Math.min(.92,risk));
+    const value=26+s.pile*5;let score=(ours?hold:-(hold))*value*w.hold;
+    if(active&&s.active&&s.live&&s.last===winner.seat)score+=(ours?1:-1)*hold*(22+s.pile*8)*w.scoop;
+    if(winner.seat===seat&&active&&s.last!==seat){const controls=hand.filter(x=>x.id!==c.id&&x.rank!=='A'&&!unseen[x.suit].some(y=>EX_RANK(y)>EX_RANK(x))).length;score+=Math.min(16,controls*5)*hold*w.scoop;}
+    let cost=rank*.85+(c.suit===s.trump?5:0)+(rank>=12?3:0)+(!unseen[c.suit].some(x=>EX_RANK(x)>rank)&&rank>0?5:0);
+    if(play.zeroAce)cost-=4;
+    if(!lead){
+      if(!active){score+=(def?8/counts[c.suit]:-4*([0,1,2,3].filter(o=>EX_TEAM(o)!==team&&s.voids[o].includes(c.suit)).length))*w.lead;}
+      else if(c.suit!==s.trump&&s.voids[partner].includes(c.suit))score+=5*w.lead;
+    }
+    if(s.trick.length&&winner.seat===seat&&EX_TEAM(bestPlayInTrick(s.trick,s.trump,active).seat)===team)cost+=4;
+    score-=cost*w.cost;
+    if(score>bestScore){bestScore=score;best=c;}
+  }
+  return best;
+}
+function exRoll(s,w=EX_DEFAULT){let steps=0;while(!s.done&&steps++<52){const cards=exLegal(s);if(!cards.length)return null;exApply(s,exPolicy(s,cards,w));}return s.done?s:null;}
+function exUtility(s,team,scores=[0,0]){
+  const bidder=EX_TEAM(s.holder),made=s.won[bidder]>=s.bid,delta=(made?s.bid:-2*s.bid)*(bidder===team?1:-1);
+  const margin=scores[team]-scores[1-team]+delta;
+  // Match-winning / losing contracts dominate, then net score. Tiny trick tie-break.
+  return delta+(margin>=52?35:margin<=-52?-35:0)+.025*(s.won[team]-s.won[1-team]);
+}
+function exEndgame(s,team,scores){
+  if(s.done)return exUtility(s,team,scores);
+  const cards=exLegal(s),maximize=EX_TEAM(s.turn)===team;
+  let value=maximize?-Infinity:Infinity;
+  for(const c of cards){const child=exClone(s);exApply(child,c);const v=exEndgame(child,team,scores);value=maximize?Math.max(value,v):Math.min(value,v);}
+  return value;
+}
+function exSearchCard(room,seat,{samples=40,rng=Math.random,weights=EX_DEFAULT}={}){
+  const ids=legalMoveIds(room,seat);if(ids.length<=1)return ids[0]||null;
+  const cards=room.hands[seat].filter(c=>ids.includes(c.id)), sums=cards.map(()=>0);let n=0;
+  for(let tries=0;tries<samples*4&&n<samples;tries++){
+    const base=exWorld(room,seat,rng);if(!base)continue;
+    const results=cards.map(c=>{const s=exClone(base);if(!exLegal(s).some(x=>x.id===c.id))return null;exApply(s,c);if(s.hands.reduce((n,h)=>n+h.length,0)<=7)return exEndgame(s,EX_TEAM(seat),room.scores);const end=exRoll(s,weights);return end?exUtility(end,EX_TEAM(seat),room.scores):null;});
+    if(results.some(x=>x===null))continue;
+    results.forEach((v,i)=>sums[i]+=v);n++;
+  }
+  if(!n)return chooseHeuristicCard(room,seat);
+  // On equal outcomes preserve the heuristic preference as a tie breaker.
+  const fallback=chooseHeuristicCard(room,seat);
+  let best=0;for(let i=1;i<cards.length;i++)if(sums[i]>sums[best]+1e-8||(Math.abs(sums[i]-sums[best])<1e-8&&cards[i].id===fallback))best=i;
+  return cards[best].id;
+}
+function exFresh(hands,holder,card,bid){return {hands:hands.map(h=>h.slice()),trump:card.suit,lock:card.id,holder,active:false,live:false,last:null,ace:[false,false,false,false],turn:holder,trick:[],pile:0,won:[0,0],bid,voids:[[],[],[],[]],visible:new Set(),done:false};}
+function exDeal(room,seat,rng){const own=room.hands[seat].slice(),ids=new Set(own.map(c=>c.id)),deck=exShuffle(EX_DECK.filter(c=>!ids.has(c.id)),rng);const first=[[],[],[],[]];first[seat]=own;for(let s=0;s<4;s++)if(s!==seat)first[s]=deck.splice(0,5);const hands=first.map(h=>h.concat(deck.splice(0,8)));return {first,hands};}
+function exSearchTrump(room,seat,{samples=48,rng=Math.random,weights=EX_DEFAULT}={}){
+  const candidates=room.hands[seat],sum=candidates.map(()=>0);
+  for(let i=0;i<samples;i++){const {hands}=exDeal(room,seat,rng);candidates.forEach((c,j)=>{const end=exRoll(exFresh(hands,seat,c,room.highBid.amount),weights);sum[j]+=end?exUtility(end,EX_TEAM(seat),room.scores):0;});}
+  return candidates[sum.indexOf(Math.max(...sum))]?.id||chooseHeuristicTrump(room,seat);
+}
+function exSearchBid(room,seat,{samples=64,rng=Math.random,weights=EX_DEFAULT}={}){
+  const floor=room.highBid?room.highBid.amount+1:7;if(floor>13)return 'pass';
+  const choices=['pass',...Array.from({length:14-floor},(_,i)=>floor+i)],sum=choices.map(()=>0);
+  for(let i=0;i<samples;i++){
+    const {first,hands}=exDeal(room,seat,rng);
+    const trumps=first.map((h,s)=>h.find(c=>c.id===chooseHeuristicTrump({hands:first},s)));
+    choices.forEach((amount,j)=>{
+      let high=amount==='pass'?room.highBid:{seat,amount};
+      for(let step=1;step<4-room.bidCount;step++){const p=(seat+step)%4,a=chooseHeuristicBid({hands:first,highBid:high},p);if(a!=='pass')high={seat:p,amount:a};}
+      high=high||{seat:room.firstBidder,amount:7};
+      const end=exRoll(exFresh(hands,high.seat,trumps[high.seat],high.amount),weights);
+      sum[j]+=end?exUtility(end,EX_TEAM(seat),room.scores):0;
+    });
+  }
+  // Require a modest edge over passing to reduce noisy overbids.
+  let best=0;for(let i=1;i<choices.length;i++)if(sum[i]>sum[best]+(best===0?samples*.6:0))best=i;
+  return choices[best];
+}
+function chooseBotCard(room,seat){return exSearchCard(room,seat,{samples:EX_SAMPLES});}
+function chooseBotTrump(room,seat){return exSearchTrump(room,seat,{samples:EX_SAMPLES});}
+function chooseBotBid(room,seat){return exSearchBid(room,seat,{samples:Math.max(EX_SAMPLES,48)});}
+const EX_SAMPLES=Math.max(8,Math.min(160,Number(process.env.RANG_AI_SAMPLES)||64));
+// ===== End expert search =====
+
 function runBotTurn(code) {
   const room = rooms.get(code);
   if (!room) return;
@@ -965,6 +1159,7 @@ function joinRoom(ws, room, name, playerId) {
   if (room.phase !== "lobby") return send(ws, { type: "error", message: "That game has already started." });
   const seat = room.seats.findIndex((s) => s === null);
   if (seat === -1) return send(ws, { type: "error", message: "Room is full (4 players)." });
+  if (playerId && (room.spectators.some(s => s.id === playerId) || room.seats.some(s => s && s.id === playerId))) return send(ws, {type:"error", message:"Already registered in this room. Reconnect instead."});
   const id = playerId || Math.random().toString(36).slice(2);
   room.seats[seat] = { id, name: String(name).slice(0, 16), ws, connected: true };
   ws.roomCode = room.code; ws.seat = seat; ws.playerId = id; ws.isSpectator = false;
@@ -976,10 +1171,11 @@ function joinRoom(ws, room, name, playerId) {
 }
 
 function joinSpectator(ws, room, name, playerId) {
+  if (playerId && room.seats.some(s => s && s.id === playerId)) return send(ws, {type:"error", message:"Players cannot spectate their own room."});
   const id = playerId || Math.random().toString(36).slice(2);
   let existing = room.spectators.find((s) => s.id === id);
   if (!existing) {
-    existing = { id, name: String(name).slice(0, 16), ws, connected: true };
+    existing = { id, watchSeat: null, name: String(name).slice(0, 16), ws, connected: true };
     room.spectators.push(existing);
   } else {
     existing.name = String(name || existing.name || "Spectator").slice(0, 16);
@@ -993,7 +1189,19 @@ function joinSpectator(ws, room, name, playerId) {
 
 function handle(ws, msg) {
   const room = rooms.get(ws.roomCode);
+  if (!msg || typeof msg.type !== "string") return;
+  if (ws.isSpectator && !["choosePerspective", "requestTrumpHighlight"].includes(msg.type)) return;
+  if (room && ws.seat != null && ["join", "spectate", "rejoin", "create", "createBots"].includes(msg.type)) return;
   switch (msg.type) {
+    case "choosePerspective": {
+      if (!room || !ws.isSpectator) return;
+      const sp = room.spectators.find(s => s.id === ws.playerId && s.ws === ws);
+      if (!sp || sp.watchSeat != null) return;
+      if (!Number.isInteger(msg.seat) || msg.seat < 0 || msg.seat > 3 || !room.seats[msg.seat]) return;
+      sp.watchSeat = msg.seat;
+      broadcast(room);
+      break;
+    }
     case "create": {
       const code = makeCode();
       const r = newRoom(code);
@@ -1092,7 +1300,7 @@ function handle(ws, msg) {
       // Any seated player on either team may privately highlight cards matching
       // the selected trump suit. The reply is sent only to this socket and is
       // never stored in shared state or broadcast to the other devices.
-      if (!room || ws.isSpectator || ws.seat == null) return;
+      if (!room || (ws.isSpectator ? !room.spectators.some(s => s.id === ws.playerId && s.ws === ws && s.watchSeat != null) : ws.seat == null)) return;
       if (!room.trump || room.trumpHolder == null || room.phase === "lobby" || room.phase === "bidding" || room.phase === "pickTrump") {
         return send(ws, { type: "trumpHighlight", suit: null, message: "Trump has not been selected yet." });
       }
@@ -1147,6 +1355,7 @@ function handle(ws, msg) {
       const zeroAce = card.rank === "A" && room.aceWonLastTrick[ws.seat];
 
       // apply the play
+      if (faceDown) room.botPrivateDiscards[ws.seat].push({trick:room.botTrickHistory.length,card});
       room.hands[ws.seat] = hand.filter((c) => c.id !== card.id);
       room.trick.push({ seat: ws.seat, card, faceDown, zeroAce });
       room.lastTrick = null;
