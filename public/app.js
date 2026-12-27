@@ -77,10 +77,10 @@ function bid(a){ sendMsg({type:"bid",amount:a}); }
 function pickTrump(cardId){ sendMsg({type:"pickTrump",cardId}); }
 function playCard(id){ sendMsg({type:"play",cardId:id}); }
 function nextHand(){ sendMsg({type:"nextHand"}); }
-function skipMe(){ if(!state || state.phase!=="handover" || me.seat==null) return; if(state.skipsDone && state.skipsDone[me.seat]) return; const n=Math.min(13,(localSkipTaps[me.seat]||0)+1); localSkipTaps[me.seat]=n; if(n>=13){ sendMsg({type:"skip"}); } render(false); }
+function skipMe(){ if(!state || state.isSpectator || state.phase!=="handover" || me.seat==null) return; if(state.skipsDone && state.skipsDone[me.seat]) return; const n=Math.min(13,(localSkipTaps[me.seat]||0)+1); localSkipTaps[me.seat]=n; if(n>=13){ sendMsg({type:"skip"}); } render(false); }
 function newMatch(){ if(confirm("Reset this match and return everyone to the lobby?")) sendMsg({type:"newMatch"}); }
 function infoBadgeTap(ev){
-  if(!state || state.isSpectator || me.seat==null) return;
+  if(!state || me.seat==null) return;
   const now=Date.now();
   if(now-lastInfoBadgeTap<=420){
     lastInfoBadgeTap=0;
@@ -105,13 +105,17 @@ function render(flashReveal=false){
   if(!state){ landing(wrap); return; }
   document.getElementById("scorebar").style.visibility = state.phase==="lobby"?"hidden":"visible";
   if(state.phase!=="lobby") updateScorebar();
+  if(state.isSpectator && me.seat==null){ perspectivePicker(wrap); return; }
   if(state.phase==="lobby") lobby(wrap); else tableView(wrap, flashReveal);
+}
+function perspectivePicker(wrap){
+  wrap.innerHTML=`<div class="lobby"><h2>Choose a player to watch</h2><p>Your perspective stays fixed for this room, including after reconnecting.</p><div class="row">${state.players.map((p,i)=>p?`<button class="btn ghost" onclick="sendMsg({type:'choosePerspective',seat:${i}})">${esc(p.name)} · Seat ${i+1}</button>`:'').join('')}</div><p class="hint">${state.players.some(Boolean)?'Read-only live view.':'Waiting for players to join.'}</p></div>`;
 }
 function updateScorebar(){
   const scorebar=document.getElementById("scorebar");
   const overallMargin=Math.abs((state.scores[0]||0)-(state.scores[1]||0));
   if(scorebar) scorebar.classList.toggle("danger", overallMargin>=DANGER_MARGIN);
-  if(state.isSpectator || me.seat==null){
+  if(me.seat==null){
     document.getElementById("lab0").textContent="Team 1";
     document.getElementById("lab1").textContent="Team 2";
     document.getElementById("s0").textContent=state.scores[0]||0;
@@ -120,7 +124,7 @@ function updateScorebar(){
   }
   const myTeam=TEAM_OF(me.seat), opp=1-myTeam;
   const margin=(state.scores[myTeam]||0)-(state.scores[opp]||0);
-  document.getElementById("lab0").textContent="Net · you";
+  document.getElementById("lab0").textContent=state.isSpectator?"Net · watched":"Net · you";
   document.getElementById("lab1").textContent="Net · opp";
   document.getElementById("s0").textContent=margin>0?margin:0;
   document.getElementById("s1").textContent=margin<0?-margin:0;
@@ -147,7 +151,7 @@ function lobby(wrap){
   const spectators=(state.spectators||[]).filter(p=>p&&p.connected);
   const seatCards=state.players.map((p,i)=>`<div style="border:1px solid ${p&&p.connected?'rgba(201,162,63,.65)':'rgba(155,179,168,.18)'};border-radius:16px;padding:12px;background:${p&&p.connected?'rgba(201,162,63,.10)':'rgba(0,0,0,.22)'};min-height:76px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;">
     <div style="width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:${p&&p.connected?'var(--gold)':'#2b3a35'};color:${p&&p.connected?'#1a1305':'#9bb3a8'};font-weight:800;">${p&&p.name?esc(p.name[0].toUpperCase()):i+1}</div>
-    <div style="font-size:12px;color:#dce7e0;">Seat ${i+1}${i===me.seat?' (you)':''}</div>
+    <div style="font-size:12px;color:#dce7e0;">Seat ${i+1}${i===me.seat?(state.isSpectator?' (watching)':' (you)'):''}</div>
     <div style="font-size:12px;color:${p?'var(--gold)':'#6c8479'};font-style:italic;">${p?esc(p.name):'empty'}${p&&p.bot?' · BOT':''}</div>
   </div>`).join("");
   wrap.innerHTML=`<div class="lobby" style="justify-content:flex-start;padding-top:28px;min-height:calc(100vh - 120px);">
@@ -157,13 +161,13 @@ function lobby(wrap){
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0;">${seatCards}</div>
       <p class="hint" style="max-width:360px;margin:12px auto;">Teams: seats 1 & 3 vs 2 & 4. Add bots to fill empty seats, or share this code for humans.</p>
       ${spectators.length?`<p class="hint">Watching: ${spectators.map(s=>esc(s.name)).join(", ")}</p>`:""}
-      ${seated<4?`<div class="row" style="margin-top:10px;"><button class="btn ghost" onclick="addBot()">Add bot</button><button class="btn ghost" onclick="fillBots()">Fill with bots</button></div>`:""}
-      <button class="btn" onclick="startGame()" ${seated===4?'':'disabled'} style="width:100%;max-width:280px;margin-top:10px;">${seated===4?'Start the game':`Waiting (${seated}/4)`}</button>
+      ${!state.isSpectator&&seated<4?`<div class="row" style="margin-top:10px;"><button class="btn ghost" onclick="addBot()">Add bot</button><button class="btn ghost" onclick="fillBots()">Fill with bots</button></div>`:""}
+      <button class="btn" onclick="startGame()" ${seated===4&&!state.isSpectator?'':'disabled'} style="width:100%;max-width:280px;margin-top:10px;">${state.isSpectator?'Watching · waiting for start':seated===4?'Start the game':`Waiting (${seated}/4)`}</button>
     </div>
   </div>`;
 }
-function pos(seat){ if(state && state.isSpectator) return ["bottom","left","top","right"][seat]; return ["bottom","left","top","right"][(seat-me.seat+4)%4]; }
-function teamName(t){ if(state && state.isSpectator) return t===0?"Team 1":"Team 2"; return t===TEAM_OF(me.seat)?"your team":"opponents"; }
+function pos(seat){ return ["bottom","left","top","right"][(seat-me.seat+4)%4]; }
+function teamName(t){ return t===TEAM_OF(me.seat)?"your team":"opponents"; }
 function cardText(c){ return c ? `${c.rank}${SYM[c.suit]}` : ""; }
 function trumpBadgeHtml(){
   if(state.trumpActive && state.trumpCard){
@@ -178,12 +182,12 @@ function trumpBadgeHtml(){
 function tableView(wrap, flashReveal){
   const playByPos={}; const src = state.trick.length?state.trick:(state.lastTrick?state.lastTrick.trick:[]);
   src.forEach(pl=>playByPos[pos(pl.seat)]=pl);
-  const partnerSeat=state.isSpectator ? null : (me.seat+2)%4;
+  const partnerSeat=(me.seat+2)%4;
   const cardsRemaining=state.handCounts.reduce((a,b)=>a+b,0);
   const completed=Math.floor((52-cardsRemaining-state.trick.length)/4);
   const roundNum = state.phase==="playing" ? Math.min(13,completed+1) : null;
   const bidTeam = state.highBid ? (state.highBid.seat%2) : null;
-  const myTeam=state.isSpectator ? 0 : TEAM_OF(me.seat), oppTeam=1-myTeam;
+  const myTeam=TEAM_OF(me.seat), oppTeam=1-myTeam;
   const netMargin=(state.scores[myTeam]||0)-(state.scores[oppTeam]||0);
   const overallMargin=(state.scores[0]||0)-(state.scores[1]||0);
   const dangerMargin=Math.abs(overallMargin);
@@ -192,7 +196,7 @@ function tableView(wrap, flashReveal){
 
   function seatBox(p){
     let seat=null; for(let s=0;s<4;s++) if(pos(s)===p) seat=s;
-    if(seat===null || (p==="bottom" && !state.isSpectator)) return "";
+    if(seat===null || p==="bottom") return "";
     const pl=state.players[seat];
     const active=(state.phase==="playing"&&state.turn===seat)||(state.phase==="bidding"&&state.bidTurn===seat)||(state.phase==="pickTrump"&&state.trumpHolder===seat);
     const nm=pl?esc(pl.name):"empty";
@@ -213,8 +217,8 @@ function tableView(wrap, flashReveal){
     return `<div class="played ${p} ${col}"><span class="c">${c.rank}</span><span class="p">${SYM[c.suit]}</span>${pl.zeroAce?'<span class="tdot">0</span>':(isT?'<span class="tdot"></span>':'')}</div>`;
   }
 
-  const myTurn=!state.isSpectator && state.turn===me.seat;
-  const portraitHand=window.matchMedia("(max-width: 520px) and (orientation: portrait)").matches && !state.isSpectator && state.hand.length>0;
+  const myTurn=state.turn===me.seat;
+  const portraitHand=window.matchMedia("(max-width: 520px) and (orientation: portrait)").matches && state.hand.length>0;
   function handCardHtml(c,i,noOverlap=false){
     const margin=noOverlap||i===0?0:-22;
     const locked=!state.trumpActive && state.trumpCardId===c.id;
@@ -226,7 +230,7 @@ function tableView(wrap, flashReveal){
     const playable=state.phase==="playing"&&myTurn&&state.legal.includes(c.id);
     const dim=state.phase==="playing"&&myTurn&&!state.legal.includes(c.id);
     const col=RED[c.suit]?"red":"black";
-    return `<button class="card ${col} ${playable?'playable':''} ${dim?'dim':''} ${trumpHinted?'trumphinted':''}" style="margin-left:${margin}px;z-index:${i}" ${playable?`onclick="playCard('${c.id}')"`:'disabled'}><span class="c">${c.rank}</span><span class="p">${SYM[c.suit]}</span></button>`;
+    return `<button class="card ${col} ${playable?'playable':''} ${dim?'dim':''} ${trumpHinted?'trumphinted':''}" style="margin-left:${margin}px;z-index:${i}" ${playable&&!state.isSpectator?`onclick="playCard('${c.id}')"`:'disabled'}><span class="c">${c.rank}</span><span class="p">${SYM[c.suit]}</span></button>`;
   }
   let handHtml;
   if(portraitHand){
@@ -239,7 +243,7 @@ function tableView(wrap, flashReveal){
   }
 
   wrap.innerHTML=`<div class="table ${flashReveal?'flash':''} ${showMatchDanger?'near52':''} ${portraitHand?'portraitcards':''}">
-    ${state.phase!=="handover"?`<button class="boardreset" onclick="newMatch()" title="Reset">Reset</button>`:""}
+    ${!state.isSpectator&&state.phase!=="handover"?`<button class="boardreset" onclick="newMatch()" title="Reset">Reset</button>`:""}
     ${showMatchDanger?`<div class="matchdanger"><span class="redlamp"></span><span class="dangertext">Team ${dangerTeam+1} is near 52</span><span class="dangernum">${dangerMargin}/52</span></div>`:""}
     <div class="trumpbadge">${trumpBadgeHtml()}</div>
     ${state.highBid?`<div class="bidbadge">Bid ${state.highBid.amount} \u00b7 ${teamName(bidTeam)}</div>`:''}
@@ -255,7 +259,7 @@ function tableView(wrap, flashReveal){
     <div class="felt">${playedHtml("top")}${playedHtml("left")}${playedHtml("right")}${playedHtml("bottom")}<div class="feltmsg">${esc(state.message)}</div></div>
     ${biddingPanel()}
     ${trumpPanel()}
-    <div class="handbottom"><div class="youtag">${state.isSpectator?"Watching as spectator":(myTurn&&state.phase==="playing"?"Your turn":(state.canBidNow?"Your bid":""))}</div><div class="fan ${portraitHand?'tworow':''}">${handHtml}</div></div>
+    <div class="handbottom"><div class="youtag">${state.isSpectator?`Watching ${esc(state.players[me.seat]?.name||"Player")} · read-only${myTurn&&state.phase==="playing"?" · their turn":""}`:(myTurn&&state.phase==="playing"?"Your turn":(state.canBidNow?"Your bid":""))}</div><div class="fan ${portraitHand?'tworow':''}">${handHtml}</div></div>
     ${handoverOverlay(netMargin)}
     ${trumpRevealOverlay()}
   </div>`;
@@ -267,13 +271,13 @@ function biddingPanel(){
   const floor=state.bidFloor; const opts=[]; for(let b=floor;b<=13;b++)opts.push(b);
   const title = floor > 13 ? "No higher bid possible" : `Your bid (min ${floor})`;
   return `<div class="panel"><span class="t">${title}</span>
-    ${opts.length ? `<div class="bidgrid">${opts.map(b=>`<button class="bidbtn" onclick="bid(${b})">${b}</button>`).join("")}</div>` : `<div class="hint">Only pass is available.</div>`}
-    <button class="passbtn" onclick="bid('pass')">Pass</button></div>`;
+    ${opts.length ? `<div class="bidgrid">${opts.map(b=>`<button class="bidbtn" ${state.isSpectator?"disabled":`onclick="bid(${b})"`}>${b}</button>`).join("")}</div>` : `<div class="hint">Only pass is available.</div>`}
+    <button class="passbtn" ${state.isSpectator?"disabled":"onclick=\"bid('pass')\""}>Pass</button></div>`;
 }
 function trumpPanel(){
   if(!state.isMyTrumpPick) return "";
   return `<div class="panel"><span class="t">Tap one card to hide as trump</span>
-    <div class="pickcards">${state.hand.map(c=>`<button class="pickcard ${RED[c.suit]?'red':'black'}" onclick="pickTrump('${c.id}')"><span style="font-size:15px;font-weight:700;line-height:1">${c.rank}</span><span style="font-size:18px;line-height:1">${SYM[c.suit]}</span></button>`).join("")}</div></div>`;
+    <div class="pickcards">${state.hand.map(c=>`<button class="pickcard ${RED[c.suit]?'red':'black'}" ${state.isSpectator?"disabled":`onclick="pickTrump('${c.id}')"`}><span style="font-size:15px;font-weight:700;line-height:1">${c.rank}</span><span style="font-size:18px;line-height:1">${SYM[c.suit]}</span></button>`).join("")}</div></div>`;
 }
 function trumpRevealOverlay(){
   if(!trumpRevealCard) return "";
@@ -294,7 +298,7 @@ function handoverOverlay(netMargin){
   return `<div class="overlay handover"><div class="lossstage" style="background-image:linear-gradient(rgba(4,7,6,.22),rgba(4,7,6,.42)),url('${ROUND_IMG}')">
     <div class="losstop"><div class="losstitle">${lossTitle}</div><div class="losssub">${allSkipped?"Done.":"Losing team must press TKMKBSDA to continue…"}</div></div>
     <div class="lossbuttons">${slots}</div>
-    <div class="lossactions"><button class="btn" onclick="nextHand()" ${allSkipped?"":"disabled"}>${allSkipped?"Deal next hand":"Waiting for TKMKBSDA"}</button></div>
+    <div class="lossactions"><button class="btn" onclick="nextHand()" ${allSkipped&&!state.isSpectator?"":"disabled"}>${allSkipped?"Deal next hand":"Waiting for TKMKBSDA"}</button></div>
   </div></div>`;
 }
 function skipBox(seat){
